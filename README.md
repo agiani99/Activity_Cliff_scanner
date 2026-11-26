@@ -1,6 +1,6 @@
 # Activity Cliff Scanner
 
-A pipeline of three core scripts (plus an optional transformation classifier) for detecting, enriching, and visualising **activity cliffs** in ChEMBL — structurally similar compound pairs with large potency differences — using ECFP4 fingerprints, RDKit, and the ChEMBL 37 SQLite database.
+A pipeline of three core scripts for detecting, enriching, and visualising **activity cliffs** in ChEMBL — structurally similar compound pairs with large potency differences — using ECFP4 fingerprints, RDKit, and the ChEMBL 37 SQLite database.
 
 Final output is an helpful dashboard ![dashboard](https://github.com/agiani99/Activity_Cliff_scanner/blob/main/Screenshot.png).
 
@@ -18,7 +18,7 @@ Final output is an helpful dashboard ![dashboard](https://github.com/agiani99/Ac
 8. [Recommended workflow](#recommended-workflow)
 9. [Output column reference](#output-column-reference)
 10. [Scientific notes](#scientific-notes)
-11. [Script 4 — `transformation_classifier.py`](#script-4--transformation_classifierpy)
+11. [Transformation classification (Table 1)](#transformation-classification-table-1)
 12. [Reproducing the paper numbers](#reproducing-the-paper-numbers)
 
 ---
@@ -53,8 +53,6 @@ activity_cliff_scanner.py   ──►  all_cliffs.csv
                    cliff_enrich.py ◄──┘──► all_cliffs_enriched.csv
                                                       │
                           cliff_dashboard.py ◄────────┘──► dashboard.html
-                                                      │
-              transformation_classifier.py ◄──────────┘──► *_table.csv, *_pairs.csv
 ```
 
 ---
@@ -264,7 +262,7 @@ Use `--resume` to skip already-processed assays on restart. Nothing is lost if t
 
 ## Script 2 — `cliff_enrich.py`
 
-Post-hoc enrichment of the scanner output. Adds seven annotation layers without re-running the scanner.
+Post-hoc enrichment of the scanner output. Adds eight annotation columns (plus optional PDB columns) without re-running the scanner.
 
 ### What it adds
 
@@ -279,6 +277,7 @@ Post-hoc enrichment of the scanner output. Adds seven annotation layers without 
 | `active_compound_pdb`                        | RCSB combined chemical + UniProt search                               | RCSB REST       |
 | `active_pdb_resolution_A`                    | Resolution of co-crystal structure                                    | RCSB REST       |
 | `active_pdb_method`                          | X-RAY / ELECTRON MICROSCOPY / NMR                                     | RCSB REST       |
+| `transformation_type`                        | MCS-based rule classifier (see [below](#transformation-classification-table-1)); XC50 rows by default | None            |
 
 ### Usage
 
@@ -300,7 +299,7 @@ python cliff_enrich.py \
 # Tanimoto + assay IDs only (fastest, no classification)
 python cliff_enrich.py \
     --input all_cliffs.csv \
-    --skip-protein-class \
+    --skip-protein-class --skip-transformations \
     --output all_cliffs_enriched.csv
 ```
 
@@ -316,6 +315,10 @@ python cliff_enrich.py \
 | `--skip-protein-class`  | off                      | Skip all protein class annotation                                             |
 | `--skip-uniprot-family` | off                      | Skip UniProt SIMILARITY REST fallback                                         |
 | `--no-compound-pdb`     | off                      | Skip per-compound RCSB search (faster; still annotates target PDB counts)     |
+| `--skip-transformations` | off                     | Do not add `transformation_type` (the slowest step: one MCS per pair)          |
+| `--classify-all`        | off                      | Classify transformations for all rows, not only XC50                          |
+| `--transformations-only` | off                     | Only add/overwrite `transformation_type`; skip all other enrichment steps     |
+| `--transformation-table PREFIX` | —                | Also write `PREFIX_table.csv` (Table 1) and `PREFIX_pairs.csv` (pairs + MCS features) |
 
 ### Protein class annotation — priority order
 
@@ -661,6 +664,7 @@ python cliff_dashboard.py \
 | `active_compound_pdb`      | RCSB REST             | PDB ID where exact active compound is co-crystallised with target                                 |
 | `active_pdb_resolution_A`  | RCSB REST             | Resolution (Å) of co-crystal structure                                                           |
 | `active_pdb_method`        | RCSB REST             | X-RAY DIFFRACTION / ELECTRON MICROSCOPY / SOLUTION NMR                                            |
+| `transformation_type`      | MCS rules (enricher)  | One structural-transformation label per pair, from the active compound's perspective; empty for non-XC50 rows unless `--classify-all` |
 
 ---
 
@@ -885,9 +889,9 @@ python activity_cliff_scanner.py \
 
 ---
 
-## Script 4 — `transformation_classifier.py`
+## Transformation classification (Table 1)
 
-Assigns each cliff pair **one** structural-transformation label (the classification behind Table 1 of the paper). Labels are mutually exclusive and always describe the **active** compound relative to the inactive one. It is a module imported by `cliff_enrich.py` and can also be run stand-alone.
+Assigns each cliff pair **one** structural-transformation label (the classification behind Table 1 of the paper). Labels are mutually exclusive and always describe the **active** compound relative to the inactive one. It is part of `cliff_enrich.py` and adds the `transformation_type` column by default.
 
 ### Method
 
@@ -908,16 +912,18 @@ Assigns each cliff pair **one** structural-transformation label (the classificat
 ### Usage
 
 ```bash
-# 1) as an annotation column in the enrichment step (XC50 rows only; slow, needs an MCS per pair)
+# 1) as part of the normal enrichment (default; XC50 rows only; slow, needs an MCS per pair)
 python cliff_enrich.py --input all_cliffs_neutral.csv --sqlite "C:/path/to/chembl_37_sqlite" \
-    --maps-dir ".\\MAPS" --classify-transformations --output all_cliffs_neutral_enriched.csv
+    --maps-dir ".\\MAPS" --output all_cliffs_neutral_enriched.csv
 #    add --classify-all to label every row (very slow on full-proteome files)
 
-# 2) stand-alone on a pairs CSV (needs cliff_dashboard.py importable; run from the repository root)
-python transformation_classifier.py neutral_211_pairs_enriched.csv tx_211
+# 2) only (re)label an existing pairs CSV and write the summary table (needs cliff_dashboard.py
+#    in the same folder)
+python cliff_enrich.py --input neutral_211_pairs_enriched.csv --transformations-only \
+    --transformation-table tx_211 --output neutral_211_pairs_tx.csv
 ```
 
-Outputs: new column `transformation_type` (option 1), or `tx_211_table.csv` (n, %, mean/median |ΔpXC50| per label) and `tx_211_pairs.csv` (pairs + label + the features used) (option 2). Input needs `active_smiles`, `inactive_smiles`, `delta_pXC50`.
+Outputs: the `transformation_type` column in the output CSV; with `--transformation-table`, also `tx_211_table.csv` (n, %, mean/median |ΔpXC50| per label) and `tx_211_pairs.csv` (classified pairs + label + the features used). Input needs `active_smiles`, `inactive_smiles`, `delta_pXC50`.
 
 Result on the 211 paper pairs: ring contraction 62, ring expansion 57, larger substituent 25, smaller substituent 23, ring gain 14, other same-size 9, ring loss 7, chain extension/shortening 5/4, methyl removal/addition 2/1, heteroatom swap 1, halogen loss 1.
 
@@ -931,7 +937,7 @@ python activity_cliff_scanner.py --sqlite "C:/path/to/chembl_37_sqlite" --xc50-o
 # 2. Enrich
 python cliff_enrich.py --input all_cliffs_neutral.csv --sqlite "C:/path/to/chembl_37_sqlite" --maps-dir ".\MAPS" --output all_cliffs_neutral_enriched.csv
 # 3. Transformation table (Table 1)
-python transformation_classifier.py neutral_211_pairs_enriched.csv tx_211
+python cliff_enrich.py --input neutral_211_pairs_enriched.csv --transformations-only --transformation-table tx_211 --output neutral_211_pairs_tx.csv
 # 4. Dashboard with 3D RMSD
 python cliff_dashboard.py --input all_cliffs_neutral_enriched.csv --cliff-type XC50 --output dashboard.html
 ```

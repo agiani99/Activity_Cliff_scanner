@@ -2,7 +2,7 @@
 """
 cliff_enrich.py  --  Post-hoc enrichment of activity_cliff_scanner output
 ==========================================================================
-Adds four annotation layers to an existing all_cliffs.csv:
+Adds five annotation layers (eight new columns) to an existing all_cliffs.csv:
 
   a) tanimoto_ecfp4          ECFP4 Tanimoto similarity (4 d.p.)
                              Computed from SMILES with RDKit -- no network.
@@ -31,6 +31,19 @@ Adds four annotation layers to an existing all_cliffs.csv:
                              inactive_chembl_id + target_chembl_id.  Without
                              SQLite, the column is set to "N/A (needs SQLite)".
 
+  e) transformation_type     Rule-based structural-transformation label, one per
+                             pair, from the ACTIVE compound's perspective
+                             (ring gain/loss, stereochemistry change, halogen
+                             exchange, heteroatom swap, methyl addition/removal,
+                             ring expansion/contraction, chain extension/
+                             shortening, halogen/heteroatom gain/loss, larger/
+                             smaller substituent).  Derived from the atoms outside
+                             the pairwise MCS (cliff_dashboard.find_mcs) with
+                             mutually exclusive rules in fixed priority order --
+                             see the TRANSFORMATION CLASSIFIER section below.
+                             Added by default (XC50 rows only unless
+                             --classify-all); disable with --skip-transformations.
+
 DATA SOURCES (in order of preference)
 --------------------------------------
   --sqlite PATH    Local ChEMBL .db file or directory -- recommended.
@@ -58,21 +71,31 @@ USAGE
       --skip-protein-class \\
       --output all_cliffs_enriched.csv
 
+  # Only (re)label transformations on an existing file + write the Table 1 summary:
+  python cliff_enrich.py \\
+      --input  neutral_211_pairs_enriched.csv \\
+      --transformations-only --transformation-table tx_211 \\
+      --output neutral_211_pairs_tx.csv
+
 PERFORMANCE (268 K rows)
 ------------------------
   Tanimoto          :  ~60-120 s (vectorised, unique-SMILES cache)
   Protein class     :  <5 s    (one SQL batch on unique target IDs)
   UniProt family    :  ~1 s/ID (cached; typically <2000 unique IDs)
   Inactive assay ID :  <30 s   (one SQL batch on unique inactive IDs)
+  Transformations   :  slowest step (one MCS per pair, parallel); XC50 rows only by default
 """
 
 import argparse
 import glob
 import logging
+import multiprocessing as mp
 import os
+import re
 import sqlite3
 import sys
 import time
+from collections import Counter
 from typing import Optional
 
 import numpy as np
@@ -81,7 +104,7 @@ import requests
 from tqdm import tqdm
 
 from rdkit import Chem, RDLogger
-from rdkit.Chem import rdFingerprintGenerator, DataStructs
+from rdkit.Chem import rdFingerprintGenerator, DataStructs, rdMolDescriptors
 
 # ---------------------------------------------------------------------------
 # SALT / COUNTER-ION REMOVAL -- applied to every molecule parsed by RDKit
@@ -1252,6 +1275,156 @@ def enrich(df: pd.DataFrame,
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# TRANSFORMATION CLASSIFIER  (column: transformation_type)
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Rule-based structural-transformation label for each cliff pair.  All labels are
+# from the ACTIVE compound's perspective; every pair gets exactly ONE label.
+#
+#  1. MCS of the two molecules (cliff_dashboard.find_mcs).  "Diff atoms" = atoms
+#     outside the MCS.  dn = (#diff atoms in active) - (#diff atoms in inactive).
+#  2. Rules are applied in the fixed priority order below; the first that matches
+#     wins, so the labels are mutually exclusive.
+#
+#  P1  Ring gain / ring loss          number of rings differs (RDKit CalcNumRings)
+#  P2  Stereochemistry change         identical flat SMILES, different isomeric SMILES
+#  P3  dn == 0 (same size)
+#        Halogen exchange             diff atoms are halogens on both sides, different halogen
+#        Heteroatom swap              diff atoms differ in element (e.g. C<->N, O<->S, C<->O)
+#        Other same-size change       same elements outside the MCS (isomer / position / bond-order)
+#  P4  dn != 0, exactly one extra atom (|dn| == 1)
+#        Methyl addition / removal    extra atom is a terminal carbon and the other side has no diff atoms (H <-> CH3)
+#        Ring expansion / contraction extra atom is a carbon and ring atoms lie outside the MCS on both sides
+#        Chain extension / shortening other extra carbon (CH2 in a chain)
+#        Halogen gain / loss          extra atom is a halogen
+#        Heteroatom gain / loss       extra atom is N, O, S, P, ...
+#  P5  dn != 0, |dn| >= 2
+#        Halogen gain / loss          only halogens differ
+#        Larger / smaller substituent otherwise
+#  Unclassifiable (MCS failed)        "Unclassified (no MCS)"
+#
+# The classes are descriptive and approximate (MCS-based, heavy atoms only, not a
+# formal MMP fragmentation).
+
+HALOGENS = {"F", "Cl", "Br", "I"}
+
+
+def _transformation_features(args):
+    """Worker: MCS-based features for one (index, active_smiles, inactive_smiles) pair.
+    Module-level so it can be pickled by multiprocessing (also on Windows)."""
+    idx, active_smiles, inactive_smiles = args
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import cliff_dashboard as cd
+    ma, mi = cd.smi_to_mol(active_smiles), cd.smi_to_mol(inactive_smiles)
+    if ma is None or mi is None:
+        return idx, {"mcs_ok": False}
+    mcs = cd.find_mcs(ma, mi)
+    pat = Chem.MolFromSmarts(mcs.smartsString) if mcs else None
+    if pat is None:
+        return idx, {"mcs_ok": False}
+    _, da = cd.get_atom_sets(ma, pat)
+    _, di = cd.get_atom_sets(mi, pat)
+    el = lambda m, d: "".join(sorted(m.GetAtomWithIdx(k).GetSymbol() for k in d))
+    ring = lambda m, d: sum(m.GetAtomWithIdx(k).IsInRing() for k in d)
+    term = lambda m, d: sum(1 for k in d if m.GetAtomWithIdx(k).GetSymbol() == "C"
+                            and m.GetAtomWithIdx(k).GetDegree() == 1)
+    flat = lambda m: Chem.MolToSmiles(m, isomericSmiles=False)
+    return idx, dict(mcs_ok=True, na=len(da), ni=len(di), el_a=el(ma, da), el_i=el(mi, di),
+                     ring_a_diff=ring(ma, da), ring_i_diff=ring(mi, di),
+                     term_a=term(ma, da), term_i=term(mi, di),
+                     ra=rdMolDescriptors.CalcNumRings(ma), ri=rdMolDescriptors.CalcNumRings(mi),
+                     same_flat=flat(ma) == flat(mi), same_iso=Chem.MolToSmiles(ma) == Chem.MolToSmiles(mi))
+
+
+def _element_counts(s):
+    return Counter(re.findall("[A-Z][a-z]?", s if isinstance(s, str) else ""))
+
+
+def classify_transformation_row(r):
+    """r: mapping with the feature fields.  Returns a single transformation label."""
+    if not r.get("mcs_ok", False):
+        return "Unclassified (no MCS)"
+    if r["ra"] > r["ri"]:
+        return "Ring gain in active"
+    if r["ra"] < r["ri"]:
+        return "Ring loss in active"
+    if r["same_flat"] and not r["same_iso"]:
+        return "Stereochemistry change"
+    dn = r["na"] - r["ni"]
+    xa = _element_counts(r["el_a"]) - _element_counts(r["el_i"])
+    xi = _element_counts(r["el_i"]) - _element_counts(r["el_a"])
+    if dn == 0:
+        sa, si = set(xa), set(xi)
+        if sa and si and sa <= HALOGENS and si <= HALOGENS:
+            return "Halogen exchange"
+        if sa or si:
+            return "Heteroatom swap"
+        return "Other same-size change"
+    sign_add = dn > 0
+    extra = xa if sign_add else xi
+    small_n = r["ni"] if sign_add else r["na"]
+    term_big = r["term_a"] if sign_add else r["term_i"]
+    if abs(dn) == 1:
+        e = next(iter(extra), None)
+        if e == "C":
+            if small_n == 0 and term_big == 1:
+                return "Methyl addition in active" if sign_add else "Methyl removal in active"
+            if r["ring_a_diff"] > 0 and r["ring_i_diff"] > 0:
+                return "Ring expansion in active" if sign_add else "Ring contraction in active"
+            return "Chain extension in active" if sign_add else "Chain shortening in active"
+        if e in HALOGENS:
+            return "Halogen gain in active" if sign_add else "Halogen loss in active"
+        return "Heteroatom gain in active" if sign_add else "Heteroatom loss in active"
+    if extra and set(extra) <= HALOGENS:
+        return "Halogen gain in active" if sign_add else "Halogen loss in active"
+    return "Larger substituent in active" if sign_add else "Smaller substituent in active"
+
+
+def classify_pairs(df: pd.DataFrame, active_col: str = "active_smiles",
+                   inactive_col: str = "inactive_smiles", processes: Optional[int] = None):
+    """Return (labels, features): a label Series and a feature DataFrame aligned to df.index.
+    Features are computed in parallel (one MCS per pair)."""
+    jobs = [(i, a, b) for i, a, b in zip(df.index, df[active_col], df[inactive_col])]
+    n = processes or max(1, mp.cpu_count() - 1)
+    if n > 1 and len(jobs) > 8:
+        with mp.Pool(n) as p:
+            res = dict(tqdm(p.imap_unordered(_transformation_features, jobs, chunksize=4),
+                            total=len(jobs), desc="Transformations", unit="pair"))
+    else:
+        res = dict(map(_transformation_features, jobs))
+    feats = pd.DataFrame([res[i] for i in df.index], index=df.index)
+    return feats.apply(classify_transformation_row, axis=1), feats
+
+
+def transformation_summary_table(df: pd.DataFrame, label_col: str = "transformation_type",
+                                 delta_col: str = "delta_pXC50") -> pd.DataFrame:
+    """n, %, mean and median delta per label (Table 1 of the paper)."""
+    t = df.groupby(label_col).agg(n=(label_col, "size"), mean=(delta_col, "mean"),
+                                  median=(delta_col, "median"))
+    t["pct"] = 100 * t.n / len(df)
+    return t.sort_values("n", ascending=False).round(3)
+
+
+def add_transformation_column(df: pd.DataFrame, all_rows: bool = False):
+    """Append 'transformation_type' (mutually exclusive structural-transformation label).
+    Only XC50 rows are classified unless all_rows=True; other rows get "".
+    Returns (df, features) -- features are the per-pair MCS fields used by the rules."""
+    mask = pd.Series(True, index=df.index)
+    if not all_rows and "cliff_type" in df.columns:
+        mask = df["cliff_type"].astype(str).eq("XC50")
+    sub = df[mask]
+    logger.info(f"\n[Step 5] Transformation type for {len(sub):,} pairs (MCS-based, slow)")
+    df["transformation_type"] = ""
+    feats = pd.DataFrame(index=sub.index)
+    if len(sub):
+        labels, feats = classify_pairs(sub)
+        df.loc[sub.index, "transformation_type"] = labels
+    return df, feats
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # OUTPUT COLUMN ORDER
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -1358,33 +1531,26 @@ def parse_args():
                        "per-compound RCSB search for active_compound_pdb. "
                        "Much faster (no network calls)."
                    ))
-    p.add_argument("--classify-transformations", action="store_true",
+    p.add_argument("--skip-transformations", action="store_true",
                    help=(
-                       "Add column 'transformation_type' (rule-based structural change from the "
-                       "active compound's perspective; see transformation_classifier.py). "
-                       "Needs an MCS per pair, so it is slow: applied to XC50 rows only unless "
-                       "--classify-all is given."
+                       "Skip the 'transformation_type' column (rule-based structural change "
+                       "from the active compound's perspective; added by default).  It needs "
+                       "an MCS per pair, so it is the slowest step: applied to XC50 rows only "
+                       "unless --classify-all is given."
                    ))
     p.add_argument("--classify-all", action="store_true",
-                   help="With --classify-transformations: classify ALL rows (very slow on "
+                   help="Classify transformations for ALL rows, not only XC50 (very slow on "
                         "full-proteome files with hundreds of thousands of pct_fallback pairs).")
+    p.add_argument("--transformations-only", action="store_true",
+                   help="Only add/overwrite 'transformation_type' on the input file; skip all "
+                        "other enrichment steps (e.g. to relabel an already enriched file).")
+    p.add_argument("--transformation-table", metavar="PREFIX", default=None,
+                   help="Also write PREFIX_table.csv (n, %%, mean/median delta_pXC50 per label; "
+                        "Table 1 of the paper) and PREFIX_pairs.csv (classified pairs + the "
+                        "MCS features used by the rules).")
+    # Kept so that older commands still run: classification is now on by default.
+    p.add_argument("--classify-transformations", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args()
-
-
-def add_transformation_column(df: pd.DataFrame, all_rows: bool = False) -> pd.DataFrame:
-    """Annotate pairs with a mutually exclusive structural-transformation label."""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from transformation_classifier import classify_pairs
-    mask = pd.Series(True, index=df.index)
-    if not all_rows and "cliff_type" in df.columns:
-        mask = df["cliff_type"].astype(str).eq("XC50")
-    sub = df[mask]
-    logger.info(f"\nClassifying transformations for {len(sub):,} pairs (MCS-based, slow)...")
-    df["transformation_type"] = ""
-    if len(sub):
-        labels, _ = classify_pairs(sub)
-        df.loc[sub.index, "transformation_type"] = labels
-    return df
 
 
 def main():
@@ -1403,19 +1569,38 @@ def main():
     df = pd.read_csv(args.input, low_memory=False)
     logger.info(f"  {len(df):,} rows, {len(df.columns)} columns")
 
-    # ── Enrich ───────────────────────────────────────────────────────────────
-    df_enriched = enrich(
-        df,
-        sqlite_path=args.sqlite,
-        sifts_path=args.sifts,
-        maps_dir=args.maps_dir,
-        skip_protein_class=args.skip_protein_class,
-        use_uniprot_family=not args.skip_uniprot_family,
-        lookup_active_compound_pdb=(not args.no_compound_pdb),
-    )
+    if args.skip_transformations and (args.transformations_only or args.transformation_table):
+        sys.exit("--skip-transformations cannot be combined with "
+                 "--transformations-only or --transformation-table")
 
-    if args.classify_transformations:
-        df_enriched = add_transformation_column(df_enriched, all_rows=args.classify_all)
+    # ── Enrich ───────────────────────────────────────────────────────────────
+    if args.transformations_only:
+        logger.info("\n--transformations-only: skipping enrichment steps 1-4")
+        df_enriched = df.copy()
+    else:
+        df_enriched = enrich(
+            df,
+            sqlite_path=args.sqlite,
+            sifts_path=args.sifts,
+            maps_dir=args.maps_dir,
+            skip_protein_class=args.skip_protein_class,
+            use_uniprot_family=not args.skip_uniprot_family,
+            lookup_active_compound_pdb=(not args.no_compound_pdb),
+        )
+
+    # ── (e) Transformation type ──────────────────────────────────────────────
+    if not args.skip_transformations:
+        df_enriched, tx_feats = add_transformation_column(df_enriched, all_rows=args.classify_all)
+        if args.transformation_table:
+            done = df_enriched.loc[tx_feats.index]
+            if "delta_pXC50" not in done.columns:
+                logger.warning("  No delta_pXC50 column: summary table not written.")
+            else:
+                transformation_summary_table(done).to_csv(args.transformation_table + "_table.csv")
+                pd.concat([done, tx_feats], axis=1).to_csv(
+                    args.transformation_table + "_pairs.csv", index=False)
+                logger.info(f"  Wrote {args.transformation_table}_table.csv and "
+                            f"{args.transformation_table}_pairs.csv")
 
     # ── Reorder columns ───────────────────────────────────────────────────────
     df_enriched = reorder_columns(df_enriched)
@@ -1428,9 +1613,21 @@ def main():
     logger.info("\n" + "=" * 60)
     logger.info(f"  Rows written         : {len(df_enriched):,}")
     logger.info(f"  Columns              : {len(df_enriched.columns)}")
-    logger.info(f"  New columns added    : tanimoto_ecfp4, active_assay_chembl_id,")
-    logger.info(f"                         inactive_assay_chembl_id, protein_class_l1,")
-    logger.info(f"                         protein_class_l2, protein_class_l3, protein_family")
+    if args.transformations_only:
+        logger.info(f"  New columns added    : transformation_type")
+    else:
+        logger.info(f"  New columns added    : tanimoto_ecfp4, active_assay_chembl_id,")
+        logger.info(f"                         inactive_assay_chembl_id, protein_class_l1,")
+        logger.info(f"                         protein_class_l2, protein_class_l3, protein_family")
+        if "transformation_type" in df_enriched.columns:
+            logger.info(f"                         transformation_type")
+    if "transformation_type" in df_enriched.columns:
+        tx = df_enriched["transformation_type"].astype(str)
+        tx = tx[tx != ""]
+        if len(tx):
+            logger.info("  Top transformations  :")
+            for lab, cnt in tx.value_counts().head(5).items():
+                logger.info(f"    {str(lab):<30} {int(cnt):>8,}")
     if "tanimoto_ecfp4" in df_enriched.columns:
         t = df_enriched["tanimoto_ecfp4"].dropna().to_numpy()
         if len(t):
