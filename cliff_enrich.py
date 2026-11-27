@@ -1596,9 +1596,10 @@ def main():
             if "delta_pXC50" not in done.columns:
                 logger.warning("  No delta_pXC50 column: summary table not written.")
             else:
-                transformation_summary_table(done).to_csv(args.transformation_table + "_table.csv")
+                transformation_summary_table(done).to_csv(args.transformation_table + "_table.csv",
+                                                          encoding="utf-8-sig")
                 pd.concat([done, tx_feats], axis=1).to_csv(
-                    args.transformation_table + "_pairs.csv", index=False)
+                    args.transformation_table + "_pairs.csv", index=False, encoding="utf-8-sig")
                 logger.info(f"  Wrote {args.transformation_table}_table.csv and "
                             f"{args.transformation_table}_pairs.csv")
 
@@ -1607,7 +1608,7 @@ def main():
 
     # ── Export ────────────────────────────────────────────────────────────────
     logger.info(f"\nWriting {output}...")
-    df_enriched.to_csv(output, index=False, float_format="%.4f")
+    df_enriched.to_csv(output, index=False, float_format="%.4f", encoding="utf-8-sig")
 
     # ── Summary ───────────────────────────────────────────────────────────────
     logger.info("\n" + "=" * 60)

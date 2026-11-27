@@ -170,15 +170,15 @@ SQLITE_QUALITY_FILTER_RELAXED = """
 
 IONIZABLE_GROUPS = {
     # name: (smarts, dominant_form_pH7, typical_pKa)
-    "primary_amine":   ("[NX3H2;!$(NC=O);!$(Nc)]",                    "+",        "9?11"),
-    "secondary_amine": ("[NX3H1;!$(NC=O);!$([NH1]c)]",               "+",        "9?11"),
-    "tertiary_amine":  ("[NX3H0;$(N([CX4])[CX4][CX4]);!$(NC=O)]",    "+",        "8?10"),
-    "guanidine":       ("NC(=N)N",                                     "+",        "12?13"),
-    "amidine":         ("[CX3](=N)N",                                  "+",        "10?12"),
+    "primary_amine":   ("[NX3H2;!$(NC=O);!$(Nc)]",                    "+",        "9-11"),
+    "secondary_amine": ("[NX3H1;!$(NC=O);!$([NH1]c)]",               "+",        "9-11"),
+    "tertiary_amine":  ("[NX3H0;$(N([CX4])[CX4][CX4]);!$(NC=O)]",    "+",        "8-10"),
+    "guanidine":       ("NC(=N)N",                                     "+",        "12-13"),
+    "amidine":         ("[CX3](=N)N",                                  "+",        "10-12"),
     "pyridine_N":      ("[n;H0;+0]",                                   "partial+", "~5"),
     "imidazole_N":     ("[nH]1ccnc1",                                  "partial+", "~6"),
-    "piperazine_N":    ("N1CCNCC1",                                    "+",        "5?9"),
-    "carboxylic_acid": ("[CX3](=O)[OX2H1]",                           "-",        "3?5"),
+    "piperazine_N":    ("N1CCNCC1",                                    "+",        "5-9"),
+    "carboxylic_acid": ("[CX3](=O)[OX2H1]",                           "-",        "3-5"),
     "tetrazole":       ("[nH]1nnnc1",                                  "-",        "~5"),
     "sulfonamide_NH":  ("[NH1]S(=O)(=O)",                             "partial-", "~10"),
     "phosphate":       ("[PX4](=O)([OX2H])[OX2H]",                   "-/-",      "1/6"),
@@ -194,7 +194,7 @@ IONIZABLE_GROUPS = {
 
 _UNIT_TO_NM = {
     "nm": 1.0, "pm": 1e-3,
-    "um": 1e3, "?m": 1e3, "?m": 1e3,
+    "um": 1e3, "\u00b5m": 1e3, "\u03bcm": 1e3,   # micro sign / Greek mu
     "mm": 1e6, "m":  1e9,
     "mol/l": 1e9, "nmol/l": 1.0, "umol/l": 1e3, "mmol/l": 1e6,
 }
@@ -306,7 +306,7 @@ def get_charge_ph7(mol: Optional[Chem.Mol]) -> str:
             continue
         matches = mol.GetSubstructMatches(pat)
         if matches:
-            hits.append(f"{name}(n={len(matches)}, pKa?{pka}?{form})")
+            hits.append(f"{name}(n={len(matches)}, pKa {pka}, {form})")
     return "; ".join(hits) if hits else "neutral"
 
 
@@ -1595,7 +1595,7 @@ def main():
     # ?? Demo ?????????????????????????????????????????????????????????????
     if args.demo:
         df_final = run_demo(args)
-        df_final.to_csv(args.output, index=False, float_format="%.4f")
+        df_final.to_csv(args.output, index=False, float_format="%.4f", encoding="utf-8-sig")
         print_summary(df_final, args.output)
         return
 
@@ -1760,7 +1760,7 @@ def main():
     # ?? Export ????????????????????????????????????????????????????????????
     logger.info("\n[Step 6] Writing output?")
     df_final = format_output(df_enriched, best_partner_only=args.best_partner_only)
-    df_final.to_csv(args.output, index=False, float_format="%.4f")
+    df_final.to_csv(args.output, index=False, float_format="%.4f", encoding="utf-8-sig")
     print_summary(df_final, args.output)
 
 
