@@ -15,9 +15,7 @@ Final output is an helpful dashboard ![dashboard](https://github.com/agiani99/Ac
 5. [Script 3 — `cliff_dashboard.py`](#script-3--cliff_dashboardpy)
 6. [Recommended workflow](#recommended-workflow)
 7. [Output column reference](#output-column-reference)
-8. [Scientific notes](#scientific-notes)
-9. [Transformation classification (Table 1)](#transformation-classification-table-1)
-10. [Reproducing the paper numbers](#reproducing-the-paper-numbers)
+8. [Reproducing the paper numbers](#reproducing-the-paper-numbers)
 
 
 ## Scripts overview
